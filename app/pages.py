@@ -49,6 +49,7 @@ input, select, textarea, button { font: inherit; color: var(--text); }
 input, select, textarea {
   width: 100%; margin-top: 0.3rem; padding: 0.55rem 0.7rem;
   background: #12110f; border: 1px solid var(--line); border-radius: 10px;
+  resize: none;
 }
 input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); border-color: transparent; }
 .search-line { position: relative; margin-top: 0.3rem; }
@@ -188,7 +189,7 @@ label.bad input, label.bad textarea { border-color: #e7a08a; }
 .note-line .field-error { display: none; margin: 0; }
 .text-window .field-error { display: block; margin-top: 0.45rem; }
 .text-window .field-error:empty { display: none; }
-.text-window textarea.note-write { display: block; width: 100%; min-height: 10rem; margin: 0; flex: none; }
+.text-window textarea.note-write { display: block; width: 100%; min-height: 10rem; margin: 0; flex: none; resize: none; }
 .note-line time { margin-left: auto; white-space: nowrap; }
 .stat { margin: 0.85rem 0 0; color: var(--muted); font-size: 0.9rem; }
 .matches {
