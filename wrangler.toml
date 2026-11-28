@@ -8,7 +8,3 @@ compatibility_flags = ["python_workers"]
 binding = "DB"
 database_name = "case-log"
 database_id = "4d51fb97-0202-4834-b15e-685a62e9497d"
-
-[[migrations]]
-tag = "v1"
-deleted_classes = ["CaseLogContainer"]
