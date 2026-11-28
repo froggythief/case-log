@@ -14,7 +14,7 @@ export default defineConfig({
   worker: {
     name: workerName,
     entrypoint,
-    compatibilityDate: "2026-11-29",
+    compatibilityDate: "2026-11-28",
     observability: { enabled: true },
     exports: {
       CaseLogContainer: configExports.durableObject({
