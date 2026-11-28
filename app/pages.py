@@ -1,10 +1,9 @@
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import escape
 from urllib.parse import parse_qsl, quote, urlencode, urlsplit
-from zoneinfo import ZoneInfo
 
-ALMATY = ZoneInfo("Asia/Almaty")
+ALMATY = timezone(timedelta(hours=5), "Asia/Almaty")
 STATUSES = ("open", "waiting", "closed")
 PRIORITIES = ("low", "normal", "high")
 
@@ -227,6 +226,12 @@ def e(value) -> str:
 
 
 def when(value) -> str:
+    if isinstance(value, str) and value:
+        text = value.replace("Z", "+00:00")
+        try:
+            value = datetime.fromisoformat(text)
+        except ValueError:
+            return ""
     if not isinstance(value, datetime):
         return ""
     if value.tzinfo is None:

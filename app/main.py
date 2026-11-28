@@ -6,7 +6,7 @@ from fastapi import FastAPI, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
-from app.db import db, init_db
+from app.db import db, init_db, on_worker, reset_database, set_database
 from app.pages import _match_list, list_url, render_confirm, render_edit, render_list, render_new, safe_back
 
 Status = Literal["open", "waiting", "closed"]
@@ -51,15 +51,27 @@ class NoteIn(BaseModel):
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    init_db()
+    if not on_worker():
+        init_db()
     yield
 
 
 app = FastAPI(title="Case log", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def attach_database(request: Request, call_next):
+    env = request.scope.get("env")
+    database = getattr(env, "DB", None) if env is not None else None
+    token = set_database(database)
+    try:
+        return await call_next(request)
+    finally:
+        reset_database(token)
+
+
 @app.get("/", response_class=HTMLResponse)
-def home(
+async def home(
     request: Request,
     q: str = "",
     status: str = "",
@@ -75,8 +87,8 @@ def home(
     rank = priority if priority in ("low", "normal", "high") else ""
     order = "new" if sort == "new" else "status"
     if request.headers.get("x-search") == "1":
-        return HTMLResponse(_match_list(_matching_notes(q, chosen or None, rank or None), q, chosen, order, rank))
-    cases, total, matches = _catalog(chosen or None, q, order, rank or None)
+        return HTMLResponse(_match_list(await _matching_notes(q, chosen or None, rank or None), q, chosen, order, rank))
+    cases, total, matches = await _catalog(chosen or None, q, order, rank or None)
     return render_list(
         cases,
         q,
@@ -99,13 +111,13 @@ def new_case_page():
 
 
 @app.post("/cases/form", response_class=HTMLResponse)
-def create_case_form(
+async def create_case_form(
     title: str = Form(""),
     summary: str = Form(""),
     priority: str = Form("normal"),
 ):
     try:
-        create_case(CaseIn(title=title, summary=summary, priority=priority))
+        await create_case(CaseIn(title=title, summary=summary, priority=priority))
     except ValidationError as exc:
         return HTMLResponse(
             render_new(title=title, summary=summary, priority=priority, errors=_errors(exc)),
@@ -157,13 +169,13 @@ def _edit_url(case_id: int, back: str, **extra: int) -> str:
 
 
 @app.get("/cases/{case_id}/edit", response_class=HTMLResponse)
-def edit_case_page(case_id: int, saved: int = 0, noted: int = 0, back: str = "/"):
+async def edit_case_page(case_id: int, saved: int = 0, noted: int = 0, back: str = "/"):
     message = "Saved." if saved else "Note saved." if noted else ""
-    return render_edit(get_case(case_id), ok=message, back=safe_back(back, "/"))
+    return render_edit(await get_case(case_id), ok=message, back=safe_back(back, "/"))
 
 
 @app.post("/cases/{case_id}/edit", response_class=HTMLResponse)
-def save_case_form(
+async def save_case_form(
     case_id: int,
     request: Request,
     title: str = Form(""),
@@ -182,17 +194,17 @@ def save_case_form(
                 {"ok": False, "case_id": case_id, "errors": _errors(exc)},
                 status_code=422,
             )
-        with db() as conn:
-            _case_or_404(conn, case_id)
-            row = conn.execute(
+        async with db() as conn:
+            await _case_or_404(conn, case_id)
+            row = (await conn.execute(
                 """
                 UPDATE cases
-                SET title = %s, summary = %s
-                WHERE id = %s
+                SET title = ?, summary = ?
+                WHERE id = ?
                 RETURNING id, title, summary, status, priority
                 """,
                 (cleaned.title, cleaned.summary, case_id),
-            ).fetchone()
+            )).fetchone()
         return JSONResponse(
             {
                 "ok": True,
@@ -207,7 +219,7 @@ def save_case_form(
             }
         )
     try:
-        update_case(
+        await update_case(
             case_id,
             CaseUpdate(title=title, summary=summary, status=status, priority=priority),
         )
@@ -219,7 +231,7 @@ def save_case_form(
             )
         return HTMLResponse(
             render_edit(
-                get_case(case_id),
+                await get_case(case_id),
                 errors=_errors(exc),
                 values={"title": title, "summary": summary, "status": status, "priority": priority},
                 back=back,
@@ -230,20 +242,20 @@ def save_case_form(
 
 
 @app.post("/cases/{case_id}/notes/form", response_class=HTMLResponse)
-def add_note_form(case_id: int, body: str = Form(""), back: str = Form("/")):
+async def add_note_form(case_id: int, body: str = Form(""), back: str = Form("/")):
     back = safe_back(back, "/")
     try:
-        add_note(case_id, NoteIn(body=body))
+        await add_note(case_id, NoteIn(body=body))
     except ValidationError as exc:
         return HTMLResponse(
-            render_edit(get_case(case_id), errors=_errors(exc), back=back, note_body=body),
+            render_edit(await get_case(case_id), errors=_errors(exc), back=back, note_body=body),
             status_code=422,
         )
     return RedirectResponse(_edit_url(case_id, back, noted=1), status_code=303)
 
 
 @app.post("/cases/{case_id}/notes/{note_id}")
-def save_note_form(
+async def save_note_form(
     request: Request,
     case_id: int,
     note_id: int,
@@ -252,14 +264,14 @@ def save_note_form(
 ):
     return_to = safe_back(return_to, f"/cases/{case_id}/edit")
     try:
-        saved = update_note(case_id, note_id, NoteIn(body=body))
+        saved = await update_note(case_id, note_id, NoteIn(body=body))
     except ValidationError:
         if request.headers.get("x-save") == "1":
             return JSONResponse(
                 {"ok": False, "error": "Write a note.", "note_id": note_id},
                 status_code=422,
             )
-        case = get_case(case_id)
+        case = await get_case(case_id)
         parts = urlsplit(return_to)
         back = "/"
         if parts.path == f"/cases/{case_id}/edit":
@@ -286,8 +298,8 @@ def save_note_form(
 
 
 @app.get("/cases/{case_id}/delete", response_class=HTMLResponse)
-def delete_case_page(case_id: int, back: str = "/"):
-    get_case(case_id)
+async def delete_case_page(case_id: int, back: str = "/"):
+    await get_case(case_id)
     return render_confirm(
         "Delete this case?",
         "The notes on it go too.",
@@ -297,14 +309,14 @@ def delete_case_page(case_id: int, back: str = "/"):
 
 
 @app.post("/cases/{case_id}/delete")
-def delete_case_form(case_id: int):
-    delete_case(case_id)
+async def delete_case_form(case_id: int):
+    await delete_case(case_id)
     return RedirectResponse("/", status_code=303)
 
 
 @app.get("/cases/{case_id}/notes/{note_id}/delete", response_class=HTMLResponse)
-def delete_note_page(case_id: int, note_id: int, back: str = "/"):
-    case = get_case(case_id)
+async def delete_note_page(case_id: int, note_id: int, back: str = "/"):
+    case = await get_case(case_id)
     if not any(note["id"] == note_id for note in case["notes"]):
         raise HTTPException(status_code=404, detail="Note not found")
     back = safe_back(back, "/")
@@ -318,8 +330,8 @@ def delete_note_page(case_id: int, note_id: int, back: str = "/"):
 
 
 @app.post("/cases/{case_id}/notes/{note_id}/delete")
-def delete_note_form(case_id: int, note_id: int, back: str = Form("/")):
-    delete_note(case_id, note_id)
+async def delete_note_form(case_id: int, note_id: int, back: str = Form("/")):
+    await delete_note(case_id, note_id)
     return RedirectResponse(_edit_url(case_id, back), status_code=303)
 
 
@@ -357,7 +369,7 @@ def _back_to_list(
 
 
 @app.post("/cases/{case_id}/status")
-def set_case_status(
+async def set_case_status(
     request: Request,
     case_id: int,
     status: str = Form(""),
@@ -369,9 +381,9 @@ def set_case_status(
 ):
     if status not in ("open", "waiting", "closed"):
         raise HTTPException(status_code=422, detail="Bad status")
-    with db() as conn:
-        previous = _case_or_404(conn, case_id)["status"]
-        conn.execute("UPDATE cases SET status = %s WHERE id = %s", (status, case_id))
+    async with db() as conn:
+        previous = (await _case_or_404(conn, case_id))["status"]
+        await conn.execute("UPDATE cases SET status = ? WHERE id = ?", (status, case_id))
     undo = case_id if status == "closed" and previous != "closed" else 0
     return _inline(
         request,
@@ -396,7 +408,7 @@ def set_case_status(
 
 
 @app.post("/cases/{case_id}/priority")
-def set_case_priority(
+async def set_case_priority(
     request: Request,
     case_id: int,
     priority: str = Form(""),
@@ -408,9 +420,9 @@ def set_case_priority(
 ):
     if priority not in ("low", "normal", "high"):
         raise HTTPException(status_code=422, detail="Bad priority")
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        conn.execute("UPDATE cases SET priority = %s WHERE id = %s", (priority, case_id))
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        await conn.execute("UPDATE cases SET priority = ? WHERE id = ?", (priority, case_id))
     kept = priority_filter if priority_filter in ("low", "normal", "high") and priority_filter == priority else ""
     return _inline(
         request,
@@ -427,7 +439,7 @@ def set_case_priority(
 
 
 @app.post("/cases/{case_id}/notes/{note_id}/status")
-def set_note_status(
+async def set_note_status(
     request: Request,
     case_id: int,
     note_id: int,
@@ -440,16 +452,16 @@ def set_note_status(
 ):
     if status not in ("open", "waiting", "closed"):
         raise HTTPException(status_code=422, detail="Bad status")
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        row = conn.execute(
-            "SELECT status FROM notes WHERE id = %s AND case_id = %s",
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        row = (await conn.execute(
+            "SELECT status FROM notes WHERE id = ? AND case_id = ?",
             (note_id, case_id),
-        ).fetchone()
+        )).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Note not found")
-        conn.execute(
-            "UPDATE notes SET status = %s WHERE id = %s AND case_id = %s",
+        await conn.execute(
+            "UPDATE notes SET status = ? WHERE id = ? AND case_id = ?",
             (status, note_id, case_id),
         )
     undo_note = note_id if status == "closed" and row["status"] != "closed" else 0
@@ -476,26 +488,26 @@ def set_note_status(
 
 
 @app.get("/health")
-def health():
+async def health():
     try:
-        with db() as conn:
-            conn.execute("SELECT 1")
+        async with db() as conn:
+            await conn.execute("SELECT 1")
     except Exception as exc:
         raise HTTPException(status_code=503, detail="Database is not reachable") from exc
     return {"ok": True}
 
 
 @app.post("/cases", status_code=201)
-def create_case(body: CaseIn):
-    with db() as conn:
-        row = conn.execute(
+async def create_case(body: CaseIn):
+    async with db() as conn:
+        row = (await conn.execute(
             """
             INSERT INTO cases (title, language, summary, priority)
-            VALUES (%s, %s, %s, %s)
+            VALUES (?, ?, ?, ?)
             RETURNING id, title, language, status, priority, summary, created_at
             """,
             (body.title, body.language, body.summary, body.priority),
-        ).fetchone()
+        )).fetchone()
     return row
 
 
@@ -514,45 +526,46 @@ def _search_clause(q: str) -> tuple[str, tuple[str, ...]]:
     pattern = _like(cleaned)
     return (
         """(
-            c.title ILIKE %s OR c.summary ILIKE %s
+            c.title LIKE ? OR c.summary LIKE ?
             OR EXISTS (
                 SELECT 1 FROM notes n
-                WHERE n.case_id = c.id AND n.body ILIKE %s
+                WHERE n.case_id = c.id AND n.body LIKE ?
             )
         )""",
         (pattern, pattern, pattern),
     )
 
 
-def _catalog(status, q: str, sort: str, priority):
-    with db() as conn:
-        listed = _list_cases(status, q, sort, priority, conn)
-        notes = _notes_by_case(conn, [row["id"] for row in listed])
-        total = _count_cases(conn)
-        matches = _matching_notes(q, status, priority, conn)
+async def _catalog(status, q: str, sort: str, priority):
+    async with db() as conn:
+        listed = await _list_cases(status, q, sort, priority, conn)
+        notes = await _notes_by_case(conn, [row["id"] for row in listed])
+        total = await _count_cases(conn)
+        matches = await _matching_notes(q, status, priority, conn)
     cases = [{**row, "notes": notes.get(row["id"], [])} for row in listed]
     return cases, total, matches
 
 
-def _notes_by_case(conn, case_ids: list[int]) -> dict[int, list]:
+async def _notes_by_case(conn, case_ids: list[int]) -> dict[int, list]:
     if not case_ids:
         return {}
-    rows = conn.execute(
-        """
+    marks = ",".join("?" for _ in case_ids)
+    rows = (await conn.execute(
+        f"""
         SELECT id, case_id, body, status, created_at
         FROM notes
-        WHERE case_id = ANY(%s)
+        WHERE case_id IN ({marks})
         ORDER BY id
         """,
-        (case_ids,),
-    ).fetchall()
+        tuple(case_ids),
+    )).fetchall()
     grouped: dict[int, list] = {}
     for note in rows:
         grouped.setdefault(note["case_id"], []).append(note)
     return grouped
 
 
-def _matching_notes(q: str, status: str | None, priority: str | None, conn=None):
+async def _matching_notes(q: str, status: str | None, priority: str | None, conn=None):
     cleaned = q.strip()
     if not cleaned:
         return []
@@ -560,17 +573,17 @@ def _matching_notes(q: str, status: str | None, priority: str | None, conn=None)
     filters: list[str] = []
     filter_params: list[str] = []
     if status:
-        filters.append("c.status = %s")
+        filters.append("c.status = ?")
         filter_params.append(status)
     if priority:
-        filters.append("c.priority = %s")
+        filters.append("c.priority = ?")
         filter_params.append(priority)
     extra = (" AND " + " AND ".join(filters)) if filters else ""
     matched = """(
-        c.title ILIKE %s OR c.summary ILIKE %s
+        c.title LIKE ? OR c.summary LIKE ?
         OR EXISTS (
             SELECT 1 FROM notes hit
-            WHERE hit.case_id = c.id AND hit.body ILIKE %s
+            WHERE hit.case_id = c.id AND hit.body LIKE ?
         )
     )"""
     params = [pattern, pattern, pattern, *filter_params, pattern, pattern, pattern, *filter_params]
@@ -582,7 +595,7 @@ def _matching_notes(q: str, status: str | None, priority: str | None, conn=None)
                 JOIN cases c ON c.id = n.case_id
                 WHERE {matched}{extra}
                 UNION ALL
-                SELECT c.id, c.id, c.summary, c.created_at, c.title, c.priority, NULL::integer
+                SELECT c.id, c.id, c.summary, c.created_at, c.title, c.priority, NULL
                 FROM cases c
                 WHERE {matched}{extra}
                   AND NOT EXISTS (SELECT 1 FROM notes n WHERE n.case_id = c.id)
@@ -590,27 +603,27 @@ def _matching_notes(q: str, status: str | None, priority: str | None, conn=None)
             ORDER BY CASE priority WHEN 'low' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id
             """
 
-    def run(connection):
-        return connection.execute(statement, tuple(params)).fetchall()
+    async def run(connection):
+        return (await connection.execute(statement, tuple(params))).fetchall()
 
     if conn is not None:
-        return run(conn)
-    with db() as connection:
-        return run(connection)
+        return await run(conn)
+    async with db() as connection:
+        return await run(connection)
 
 
-def _count_cases(conn=None) -> int:
-    def run(connection):
-        row = connection.execute("SELECT COUNT(*) AS total FROM cases").fetchone()
+async def _count_cases(conn=None) -> int:
+    async def run(connection):
+        row = (await connection.execute("SELECT COUNT(*) AS total FROM cases")).fetchone()
         return int(row["total"])
 
     if conn is not None:
-        return run(conn)
-    with db() as connection:
-        return run(connection)
+        return await run(conn)
+    async with db() as connection:
+        return await run(connection)
 
 
-def _list_cases(
+async def _list_cases(
     status: Status | None = None,
     q: str = "",
     sort: str = "status",
@@ -620,10 +633,10 @@ def _list_cases(
     clauses: list[str] = []
     params: list[str] = []
     if status is not None:
-        clauses.append("c.status = %s")
+        clauses.append("c.status = ?")
         params.append(status)
     if priority is not None:
-        clauses.append("c.priority = %s")
+        clauses.append("c.priority = ?")
         params.append(priority)
     search, search_params = _search_clause(q)
     if search:
@@ -639,31 +652,31 @@ def _list_cases(
             ORDER BY {order}
             """
 
-    def run(connection):
-        return connection.execute(statement, tuple(params)).fetchall()
+    async def run(connection):
+        return (await connection.execute(statement, tuple(params))).fetchall()
 
     if conn is not None:
-        return run(conn)
-    with db() as connection:
-        return run(connection)
+        return await run(conn)
+    async with db() as connection:
+        return await run(connection)
 
 
 @app.get("/cases")
-def list_cases(
+async def list_cases(
     status: Status | None = Query(default=None),
     q: str = "",
     sort: str = "",
     priority: Priority | None = Query(default=None),
 ):
-    return _list_cases(status, q, "new" if sort == "new" else "status", priority)
+    return await _list_cases(status, q, "new" if sort == "new" else "status", priority)
 
 
 @app.get("/notes")
-def list_notes(q: str = ""):
+async def list_notes(q: str = ""):
     search, search_params = _search_clause(q)
     where = f"WHERE {search}" if search else ""
-    with db() as conn:
-        rows = conn.execute(
+    async with db() as conn:
+        rows = (await conn.execute(
             f"""
             SELECT n.id, n.case_id, n.body, n.created_at,
                    c.title, c.status, c.language
@@ -673,113 +686,113 @@ def list_notes(q: str = ""):
             ORDER BY {_STATUS_ORDER}, n.id
             """,
             search_params,
-        ).fetchall()
+        )).fetchall()
     return rows
 
 
-def _case_or_404(conn, case_id: int):
-    row = conn.execute(
+async def _case_or_404(conn, case_id: int):
+    row = (await conn.execute(
         """
         SELECT id, title, language, status, priority, summary, created_at
         FROM cases
-        WHERE id = %s
+        WHERE id = ?
         """,
         (case_id,),
-    ).fetchone()
+    )).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Case not found")
     return row
 
 
 @app.get("/cases/{case_id}")
-def get_case(case_id: int):
-    with db() as conn:
-        case = _case_or_404(conn, case_id)
-        notes = conn.execute(
+async def get_case(case_id: int):
+    async with db() as conn:
+        case = await _case_or_404(conn, case_id)
+        notes = (await conn.execute(
             """
             SELECT id, case_id, body, status, created_at
             FROM notes
-            WHERE case_id = %s
+            WHERE case_id = ?
             ORDER BY id
             """,
             (case_id,),
-        ).fetchall()
+        )).fetchall()
     return {**case, "notes": notes}
 
 
 @app.patch("/cases/{case_id}")
-def update_case(case_id: int, body: CaseUpdate):
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        row = conn.execute(
+async def update_case(case_id: int, body: CaseUpdate):
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        row = (await conn.execute(
             """
             UPDATE cases
-            SET title = %s, language = COALESCE(%s, language), status = %s,
-                priority = COALESCE(%s, priority), summary = %s
-            WHERE id = %s
+            SET title = ?, language = COALESCE(?, language), status = ?,
+                priority = COALESCE(?, priority), summary = ?
+            WHERE id = ?
             RETURNING id, title, language, status, priority, summary, created_at
             """,
             (body.title, body.language, body.status, body.priority, body.summary, case_id),
-        ).fetchone()
+        )).fetchone()
     return row
 
 
 @app.delete("/cases/{case_id}", status_code=204)
-def delete_case(case_id: int):
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        conn.execute("DELETE FROM cases WHERE id = %s", (case_id,))
+async def delete_case(case_id: int):
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        await conn.execute("DELETE FROM cases WHERE id = ?", (case_id,))
 
 
 @app.post("/cases/{case_id}/notes", status_code=201)
-def add_note(case_id: int, body: NoteIn):
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        note = conn.execute(
+async def add_note(case_id: int, body: NoteIn):
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        note = (await conn.execute(
             """
             INSERT INTO notes (case_id, body, status)
-            VALUES (%s, %s, %s)
+            VALUES (?, ?, ?)
             RETURNING id, case_id, body, status, created_at
             """,
             (case_id, body.body, body.status or "open"),
-        ).fetchone()
+        )).fetchone()
         if body.status is not None:
-            conn.execute(
-                "UPDATE cases SET status = %s WHERE id = %s",
+            await conn.execute(
+                "UPDATE cases SET status = ? WHERE id = ?",
                 (body.status, case_id),
             )
-        case = _case_or_404(conn, case_id)
+        case = await _case_or_404(conn, case_id)
     return {"note": note, "case": case}
 
 
-def update_note(case_id: int, note_id: int, body: NoteIn):
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        row = conn.execute(
+async def update_note(case_id: int, note_id: int, body: NoteIn):
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        row = (await conn.execute(
             """
             UPDATE notes
-            SET body = %s
-            WHERE id = %s AND case_id = %s
+            SET body = ?
+            WHERE id = ? AND case_id = ?
             RETURNING id, case_id, body, status, created_at
             """,
             (body.body, note_id, case_id),
-        ).fetchone()
+        )).fetchone()
         if row is None:
             raise HTTPException(status_code=404, detail="Note not found")
     return row
 
 
 @app.delete("/cases/{case_id}/notes/{note_id}", status_code=204)
-def delete_note(case_id: int, note_id: int):
-    with db() as conn:
-        _case_or_404(conn, case_id)
-        deleted = conn.execute(
+async def delete_note(case_id: int, note_id: int):
+    async with db() as conn:
+        await _case_or_404(conn, case_id)
+        deleted = (await conn.execute(
             """
             DELETE FROM notes
-            WHERE id = %s AND case_id = %s
+            WHERE id = ? AND case_id = ?
             RETURNING id
             """,
             (note_id, case_id),
-        ).fetchone()
+        )).fetchone()
         if deleted is None:
             raise HTTPException(status_code=404, detail="Note not found")

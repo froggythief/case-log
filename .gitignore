@@ -4,4 +4,8 @@ __pycache__/
 *.pyc
 node_modules/
 .cloudflare/
+.venv/
+.venv-workers/
+python_modules/
+.wrangler/
 .dev.vars
