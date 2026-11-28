@@ -123,7 +123,13 @@ button.pill { cursor: pointer; font: inherit; }
 .pencil:hover { color: var(--accent); }
 summary.pencil { list-style: none; }
 summary.pencil::-webkit-details-marker { display: none; }
-.crop { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.crop { display: block; max-width: 14rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.crop, button.note-read {
+  border: 0; background: transparent; padding: 0; margin: 0;
+  font: inherit; color: inherit; text-align: left; cursor: pointer;
+}
+button.summary-crop { color: var(--muted); }
+button.summary-crop:hover, button.note-read:hover { color: var(--text); }
 .inline-edit[hidden] { display: none !important; }
 .case-fields { display: flex; flex-direction: column; gap: 0.35rem; margin-bottom: 0.55rem; }
 .case-fields input, .case-fields textarea { margin-top: 0.25rem; }
@@ -145,18 +151,44 @@ label.bad input, label.bad textarea { border-color: #e7a08a; }
   color: #e7a08a; text-decoration: none; flex: none;
 }
 .trash:hover { color: #f0c2b0; }
+.edit-delete { display: flex; justify-content: flex-end; margin-top: 1.4rem; }
+.text-window {
+  position: fixed; inset: 0; z-index: 30;
+  display: grid; place-items: center;
+  background: rgba(8, 7, 6, 0.72);
+  padding: 1rem;
+}
+.text-window[hidden] { display: none !important; }
+.text-window .sheet {
+  width: min(36rem, 100%);
+  max-height: min(80vh, 36rem);
+  overflow: auto;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 1.1rem 1.15rem 1rem;
+}
+.text-window .full-text { margin: 0; white-space: pre-wrap; color: var(--text); }
+.window-actions { display: flex; justify-content: flex-end; align-items: center; gap: 0.75rem; margin-top: 1rem; }
+.text-close {
+  border: 0; background: transparent; color: var(--muted);
+  font-size: 1.4rem; line-height: 1; cursor: pointer; padding: 0;
+}
+.text-close:hover { color: var(--text); }
 .case-when { margin-left: auto; white-space: nowrap; text-align: right; }
 .details { padding: 0 0.9rem 0.9rem 2.7rem; color: var(--muted); }
 .details p { margin: 0; }
 .notes { list-style: none; margin: 0.4rem 0 0; padding: 0; }
 .notes li { padding: 0.35rem 0 0.35rem 0.9rem; position: relative; }
 .note-line { display: flex; align-items: center; gap: 0.45rem; }
-.note-inplace { flex: 1; min-width: 0; display: flex; align-items: center; }
+.note-inplace { flex: 0 1 auto; min-width: 0; display: flex; align-items: center; }
 .note-read { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.note-line .note-read { flex: 0 1 14rem; max-width: 14rem; }
 .note-write { flex: 1; min-width: 0; margin: 0; padding: 0.15rem 0.45rem; }
-.note-line.is-editing .note-read { display: none; }
 .note-line .field-error { display: none; margin: 0; }
-.note-line.is-editing .field-error:not(:empty) { display: block; flex-basis: 100%; }
+.text-window .field-error { display: block; margin-top: 0.45rem; }
+.text-window .field-error:empty { display: none; }
+.text-window textarea.note-write { display: block; width: 100%; min-height: 10rem; margin: 0; flex: none; }
 .note-line time { margin-left: auto; white-space: nowrap; }
 .stat { margin: 0.85rem 0 0; color: var(--muted); font-size: 0.9rem; }
 .matches {
@@ -437,17 +469,48 @@ def _pill_radios(name: str, current: str, options: tuple[str, ...] | list[str]) 
     return f'<div class="switch">{"".join(items)}</div>'
 
 
-def _note_form(case_id: int, note: dict, return_to: str, q: str, draft: str | None, error: str) -> str:
+def _text_window(window_id: str, text_html: str, trash_href: str = "", full_attr: str = "") -> str:
+    trash = (
+        f'<a class="trash" href="{e(trash_href)}" aria-label="Delete">{TRASH}</a>' if trash_href else ""
+    )
+    return (
+        f'<div class="text-window" id="{e(window_id)}" hidden>'
+        f'<div class="sheet" role="dialog" aria-label="Text">'
+        f'<p class="full-text"{full_attr}>{text_html}</p>'
+        f'<div class="window-actions">{trash}'
+        f'<button type="button" class="text-close" aria-label="Close">×</button>'
+        "</div></div></div>"
+    )
+
+
+def _note_form(
+    case_id: int,
+    note: dict,
+    return_to: str,
+    q: str,
+    draft: str | None,
+    error: str,
+    trash_href: str,
+    trash_in_window: bool,
+) -> str:
     value = note["body"] if draft is None else draft
     shown = highlight(note["body"], q) if draft is None else e(value)
-    hidden = "" if error else " hidden"
+    opened = "" if error else " hidden"
+    trash = (
+        f'<a class="trash" href="{e(trash_href)}" aria-label="Delete">{TRASH}</a>' if trash_in_window else ""
+    )
     return (
         f'<form class="note-inplace" data-field="body" action="/cases/{case_id}/notes/{note["id"]}" method="post">'
         f'<input type="hidden" name="return_to" value="{e(return_to)}" />'
-        f'<span class="note-read" data-note-text="{note["id"]}">{shown}</span>'
-        f'<input class="note-write" name="body" value="{e(value)}"{hidden} />'
-        '<button type="submit" hidden>Save</button>'
+        f'<button type="button" class="text-open note-read" data-window="note-text-{note["id"]}" data-note-text="{note["id"]}">{shown}</button>'
+        f'<div class="text-window" id="note-text-{note["id"]}"{opened}>'
+        f'<div class="sheet" role="dialog" aria-label="Text">'
+        f'<textarea class="note-write" name="body" data-note-full="{note["id"]}">{e(value)}</textarea>'
         f"{_field_error(error) or '<span class=\"field-error\"></span>'}"
+        f'<div class="window-actions">{trash}'
+        f'<button type="button" class="text-close" aria-label="Close">×</button>'
+        "</div></div></div>"
+        '<button type="submit" hidden>Save</button>'
         "</form>"
     )
 
@@ -463,6 +526,7 @@ def _notes(
     sort: str,
     return_to: str,
     note_draft: dict | None = None,
+    trash_in_window: bool = False,
 ) -> str:
     del controls, status, sort
     note_draft = note_draft or {}
@@ -474,12 +538,13 @@ def _notes(
         draft = note_draft.get("body") if note_draft.get("id") == note["id"] else None
         error = note_draft.get("error", "") if note_draft.get("id") == note["id"] else ""
         editing = " is-editing" if error else ""
+        line_trash = "" if trash_in_window else f'<a class="trash" href="{e(href)}" aria-label="Delete">{TRASH}</a>'
         rows.append(
             "<li>"
             f'<div class="note-line{editing}" id="note-{note["id"]}">'
-            f"{_note_form(case_id, note, return_to, q, draft, error)}"
+            f"{_note_form(case_id, note, return_to, q, draft, error, href, trash_in_window)}"
             f'<button type="button" class="pencil note-pencil" aria-label="Edit">{PENCIL}</button>'
-            f'<a class="trash" href="{href}" aria-label="Delete">{TRASH}</a>'
+            f"{line_trash}"
             f'<time class="when">{e(when(note["created_at"]))}</time>'
             "</div>"
             "</li>"
@@ -619,6 +684,8 @@ SAVE_SCRIPT = """
           crop.hidden = false;
           crop.textContent = data.summary;
         }
+        var summaryFull = row.querySelector("[data-summary-full]");
+        if (summaryFull) summaryFull.textContent = data.summary;
       }
       var panel = row.querySelector(".inline-edit");
       if (panel) panel.hidden = true;
@@ -632,14 +699,13 @@ SAVE_SCRIPT = """
     if (data.body && data.note_id) {
       var text = document.querySelector('[data-note-text="' + data.note_id + '"]');
       if (text) text.textContent = data.body;
+      var noteFull = document.querySelector('[data-note-full="' + data.note_id + '"]');
+      if (noteFull) noteFull.value = data.body;
       var line = form.closest(".note-line");
       if (line) {
         line.classList.remove("is-editing");
-        var written = line.querySelector(".note-write");
-        if (written) {
-          written.value = data.body;
-          written.hidden = true;
-        }
+        var box = line.querySelector(".text-window");
+        if (box) box.hidden = true;
       }
     } else if (data.note_id && data.status) {
       select(document.querySelector('form[data-note="' + data.note_id + '"]'), data.status);
@@ -675,6 +741,7 @@ SAVE_SCRIPT = """
             return;
           }
           form.querySelectorAll(".field-error").forEach(function (slot) { slot.textContent = ""; });
+          forget(form);
           apply(data, form);
         });
       })
@@ -701,11 +768,13 @@ SAVE_SCRIPT = """
     if (notePencil) {
       event.preventDefault();
       var line = notePencil.closest(".note-line");
-      var input = line && line.querySelector(".note-write");
-      if (!line || !input) return;
-      line.classList.add("is-editing");
-      input.hidden = false;
-      input.focus();
+      var opener = line && line.querySelector(".text-open");
+      var box = opener && document.getElementById(opener.getAttribute("data-window"));
+      if (!box) return;
+      document.querySelectorAll(".text-window").forEach(function (open) { open.hidden = true; });
+      box.hidden = false;
+      var area = box.querySelector("textarea");
+      if (area) area.focus();
       return;
     }
     var link = event.target.closest("a.pencil");
@@ -775,16 +844,91 @@ SAVE_SCRIPT = """
     var target = null;
   if (location.hash.length > 1) target = document.getElementById(location.hash.slice(1));
   if (target && target.classList.contains("note-line")) {
-    var input = target.querySelector(".note-write");
-    target.classList.add("is-editing");
-    if (input) {
-      input.hidden = false;
-      input.focus();
+    var opener = target.querySelector(".text-open");
+    var box = opener && document.getElementById(opener.getAttribute("data-window"));
+    if (box) {
+      box.hidden = false;
+      var area = box.querySelector("textarea");
+      if (area) area.focus();
     }
   }
   if (!target) target = document.querySelector("details.case[open]");
   if (target && target.scrollIntoView) target.scrollIntoView({ block: "center", behavior: "smooth" });
+
+  document.addEventListener("click", function (event) {
+    var opener = event.target.closest(".text-open");
+    if (opener) {
+      var box = document.getElementById(opener.getAttribute("data-window"));
+      document.querySelectorAll(".text-window").forEach(function (open) { open.hidden = true; });
+      if (box) box.hidden = false;
+      return;
+    }
+    if (event.target.classList.contains("text-window") || event.target.closest(".text-close")) {
+      var open = event.target.closest(".text-window");
+      if (open) open.hidden = true;
+    }
+  });
+
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    document.querySelectorAll(".text-window").forEach(function (open) { open.hidden = true; });
+  });
+
+  document.addEventListener("submit", function (event) {
+    var form = event.target;
+    if (!(form instanceof HTMLFormElement) || form.dataset.field) return;
+    forget(form);
+  }, true);
+
+  rememberWriting();
 })();
+
+function writingKey(el) {
+  if (!el || (el.name !== "title" && el.name !== "summary" && el.name !== "body")) return "";
+  if (el.type === "hidden") return "";
+  var form = el.form;
+  if (!form) return "";
+  var action = form.getAttribute("action") || "";
+  if (action === "/cases/form") return "caselog:new:" + el.name;
+  var parts = action.split("/").filter(Boolean);
+  if (parts[0] !== "cases") return "";
+  if (parts.length === 3 && parts[2] === "edit") return "caselog:case:" + parts[1] + ":" + el.name;
+  if (parts.length === 4 && parts[2] === "notes" && parts[3] === "form") return "caselog:case:" + parts[1] + ":new-note";
+  if (parts.length === 4 && parts[2] === "notes" && el.name === "body") return "caselog:note:" + parts[3];
+  return "";
+}
+
+function forget(form) {
+  if (!form) return;
+  form.querySelectorAll("input, textarea").forEach(function (el) {
+    var key = writingKey(el);
+    if (!key) return;
+    try { localStorage.removeItem(key); } catch (err) {}
+  });
+}
+
+function rememberWriting() {
+  document.querySelectorAll("input, textarea").forEach(function (el) {
+    var key = writingKey(el);
+    if (!key) return;
+    try {
+      var saved = localStorage.getItem(key);
+      if (saved !== null && saved !== el.value) {
+        el.value = saved;
+        var preview = el.form && el.form.querySelector(".note-read");
+        if (preview) preview.textContent = saved;
+      }
+    } catch (err) {}
+    el.addEventListener("input", function () {
+      try {
+        if (el.value) localStorage.setItem(key, el.value);
+        else localStorage.removeItem(key);
+      } catch (err) {}
+      var preview = el.form && el.form.querySelector(".note-read");
+      if (preview && el.name === "body") preview.textContent = el.value;
+    });
+  });
+}
 </script>
 """
 
@@ -872,7 +1016,8 @@ def render_list(
   </span>
 </summary>
 <div class="details">
-  <p class="summary-crop crop">{highlight(case["summary"], q)}</p>
+  <button type="button" class="text-open summary-crop crop" data-window="case-text-{case["id"]}">{highlight(case["summary"], q)}</button>
+  {_text_window(f"case-text-{case['id']}", highlight(case["summary"], q), "", " data-summary-full")}
   <div class="row-controls">
     <div class="control-line">{status_switch}</div>
     <div class="control-line">{priority_switch}</div>
@@ -919,7 +1064,7 @@ def render_new(
   <label class="{summary_class}">What happened <textarea name="summary" rows="4">{e(summary)}</textarea>{_field_error(errors.get("summary", ""))}</label>
   <button class="save" type="submit">Add case</button>
 </form>"""
-    return _shell("New case", body, back="/")
+    return _shell("New case", body, back="/", extra=SAVE_SCRIPT)
 
 
 def render_edit(
@@ -949,6 +1094,7 @@ def render_edit(
         sort="status",
         return_to=here,
         note_draft=note_draft,
+        trash_in_window=True,
     )
     title_class = "bad" if errors.get("title") else ""
     summary_class = "bad" if errors.get("summary") else ""
@@ -964,8 +1110,10 @@ def render_edit(
   {_field_error(errors.get("status", ""))}
   {_field_error(errors.get("priority", ""))}
   <label class="{summary_class}">What happened <textarea name="summary" rows="4">{e(summary)}</textarea>{_field_error(errors.get("summary", ""))}</label>
-  <button class="save" type="submit">Save</button>
-  <a id="delete-case" class="trash" href="{e(_with_back(f"/cases/{case['id']}/delete", here))}" aria-label="Delete case">{TRASH}</a>
+  <div class="window-actions">
+    <button class="save" type="submit">Save</button>
+    <a id="delete-case" class="trash" href="{e(_with_back(f"/cases/{case['id']}/delete", here))}" aria-label="Delete case">{TRASH}</a>
+  </div>
   {_message(ok, "ok")}
 </form>
 <h2>Notes</h2>

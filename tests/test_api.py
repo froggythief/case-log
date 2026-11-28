@@ -320,7 +320,12 @@ def test_the_list_filters_highlights_and_clears_search(client):
     assert f'/cases/{first["id"]}/edit?' in home.text
     assert 'aria-label="Edit"' in home.text
     assert 'class="trash"' in home.text
+    assert 'class="text-open summary-crop crop"' in home.text
+    assert 'class="text-window"' in home.text
+    actions = home.text.split('class="case-actions"', 1)[1].split("</span>", 1)[0]
+    assert 'class="trash"' in actions
     assert 'class="note-write"' in home.text
+    assert "localStorage" in home.text
     assert ">Delete</a>" not in home.text
     assert 'data-field="status" data-note' not in home.text
     assert ">Close<" not in home.text
